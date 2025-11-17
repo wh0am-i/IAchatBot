@@ -1,0 +1,8 @@
+conexao.bat
+conexao.vbs
+node_modules/
+.env
+*.json
+documents/*
+tempChats/*
+src/utils.js
