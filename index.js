@@ -5,22 +5,21 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import qrcode from 'qrcode-terminal';
 import dotenv from 'dotenv';
-import { initGemini } from './src/gemini.js';
+import { initGemini, generateGeminiResponse } from './src/gemini.js';
 import { clean_sessions } from './src/sessions.js';
-import { SYSTEM_PROMPT, SUPER_USER_PROMPT, NOTIFICATION_CONTACTS, SUPER_USER_JID } from './src/utils.js';
+import { getSuperUserMemoriesAsArray, saveSuperUserMemories, getIgnoredUsers, saveIgnoredUsers, sendDocuments, sendNotification } from './src/manager.js';
+import { SYSTEM_PROMPT, SUPER_USER_PROMPT, SUPER_USER_JID, getProductList, getProductPrices, getMedicContacts, humanRequest } from './src/utils.js';
 clean_sessions();
 dotenv.config();
 
 // --- NOVO: ler lista de chaves do .env (GEMINI_API_KEYS) e preparar índice rotativo ---
-const GEMINI_API_KEYS = (process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '')
+export const GEMINI_API_KEYS = (process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '')
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
 
-let currentGeminiKeyIndex = 0;
-
 // inicializa Gemini (usa GEMINI_API_KEY para descobrir modelo/cache — mantenha a chave principal no .env)
-const { model, url } = await initGemini();
+export const { model, url } = await initGemini();
 
 // ADICIONADAS 2 VARIÁVEIS ESM PARA SUBSTITUIR __dirname/ __filename (compatível com ESM)
 const __filename = fileURLToPath(import.meta.url);
@@ -29,310 +28,16 @@ const __dirname = path.dirname(__filename);
 // --- NOVO: SUPER_USER_NUMS para checagem numérica simplificada (sem JID) ---
 const SUPER_USER_NUMS = SUPER_USER_JID.map(jid => jid.split('@')[0]);
 
-// --- ARQUIVO DE USUÁRIOS IGNORADOS ---
-const IGNORED_USERS_FILE = 'ignored_users.txt';
-// --- NOVO: ARQUIVO DE MEMÓRIA PERMANENTE DO SUPERUSUÁRIO ---
-const SUPER_USER_MEMORIES_FILE = 'super_user_memories.txt';
-
 const tempDir = path.join(__dirname, 'tempChats');
 if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir);
 
-const documentsDir = path.join(__dirname, 'documents');
-if (!fs.existsSync(documentsDir)) fs.mkdirSync(documentsDir);
-
 const lastResponded = {};
-
-// Função para carregar a lista de usuários ignorados
-function getIgnoredUsers() {
-    try {
-        if (fs.existsSync(IGNORED_USERS_FILE)) {
-            const data = fs.readFileSync(IGNORED_USERS_FILE, 'utf8');
-            return data.split('\n').map(line => line.trim()).filter(line => line.length > 0);
-        }
-    } catch (err) {
-        console.error("Erro ao ler o arquivo de usuários ignorados:", err);
-    }
-    return [];
-}
-
-// Função para salvar a lista de usuários ignorados
-function saveIgnoredUsers(users) {
-    try {
-        fs.writeFileSync(IGNORED_USERS_FILE, users.join('\n'), 'utf8');
-    } catch (err) {
-        console.error("Erro ao salvar o arquivo de usuários ignorados:", err);
-    }
-}
-
-// --- FUNÇÕES PARA GERENCIAR A MEMÓRIA PERMANENTE ---
-function getSuperUserMemories() {
-    try {
-        if (fs.existsSync(SUPER_USER_MEMORIES_FILE)) {
-            return fs.readFileSync(SUPER_USER_MEMORIES_FILE, 'utf8');
-        }
-    } catch (err) {
-        console.error("Erro ao ler o arquivo de memórias do superusuário:", err);
-    }
-    return '';
-}
-
-// NOVO: Lê as memórias e retorna como um array de linhas
-function getSuperUserMemoriesAsArray() {
-    try {
-        if (fs.existsSync(SUPER_USER_MEMORIES_FILE)) {
-            const data = fs.readFileSync(SUPER_USER_MEMORIES_FILE, 'utf8');
-            return data.split('\n').map(line => line.trim()).filter(line => line.length > 0);
-        }
-    } catch (err) {
-        console.error("Erro ao ler o arquivo de memórias do superusuário:", err);
-    }
-    return [];
-}
-
-// NOVO: Salva um array de memórias no arquivo
-function saveSuperUserMemories(memoriesArray) {
-    try {
-        fs.writeFileSync(SUPER_USER_MEMORIES_FILE, memoriesArray.join('\n'), 'utf8');
-    } catch (err) {
-        console.error("Erro ao salvar a memória do superusuário:", err);
-    }
-}
-
-/**
- * Envia uma mensagem de notificação para os contatos pré-definidos.
- * @param {object} sock - O objeto de conexão do Baileys.
- * @param {string} type - O tipo de notificação ('documento' ou 'humano').
- * @param {string} contactJid - O JID (número) do cliente que solicitou.
- * @param {string} clientMessage - A mensagem original do cliente.
- */
-async function sendNotification(sock, type, contactJid, clientMessage, msg = null) {
-    let messageText = '';
-    const phone = normalizePhoneFromJid(contactJid, msg) || contactJid.split('@')[0];
-    if (type === 'documento') {
-        messageText = `AVISO: O cliente ${phone} enviou TODOS os documentos para cadastro.`;
-    } else if (type === 'humano') {
-        messageText = `AVISO: O cliente ${phone} solicitou falar com um ser humano. Mensagem: "${clientMessage}"`;
-    }
-    // envia apenas UMA vez para cada support contact por confirmação
-    for (const jid of NOTIFICATION_CONTACTS) {
-        try {
-            await sock.sendMessage(jid, { text: messageText });
-        } catch (err) {
-            console.error(`Falha ao notificar ${jid}:`, err);
-        }
-    }
-    console.log(`Notificação de ${type} enviada para os contatos de suporte (cliente: ${phone}).`);
-}
-
-/**
- * Envia os documentos para o cliente.
- * @param {object} sock - O objeto de conexão do Baileys.
- * @param {string} toJid - O JID do cliente.
- */
-async function sendDocuments(sock, toJid) {
-    const documentFiles = fs.readdirSync(documentsDir).filter(file => !file.startsWith('.'));
-
-    if (documentFiles.length === 0) {
-        console.error("Nenhum arquivo encontrado no diretório 'documents'.");
-        await sock.sendMessage(toJid, { text: "Desculpe, não consegui encontrar os documentos para envio. Por favor, entre em contato com um atendente." });
-        return;
-    }
-
-    // Marca busy para evitar processamento concorrente
-    setBusy(toJid);
-    try {
-        await sock.sendMessage(toJid, { text: "Ótimo! Para prosseguir com sua associação, por favor, preencha os documentos abaixo:" });
-
-        for (const file of documentFiles) {
-            const filePath = path.join(documentsDir, file);
-            const fileBuffer = fs.readFileSync(filePath);
-            const mimeType = getMimeType(file);
-
-            await sock.sendMessage(toJid, {
-                document: fileBuffer,
-                mimetype: mimeType,
-                fileName: file
-            });
-            console.log(`Documento '${file}' enviado para ${toJid}`);
-        }
-
-        await sock.sendMessage(toJid, { text: "Quando preenchidos, você pode enviá-los de volta aqui mesmo. Nossos atendentes entrarão em contato para dar seguimento ao seu processo. 🍀" });
-    } catch (err) {
-        console.error("Erro durante envio de documentos:", err);
-    } finally {
-        clearBusy(toJid);
-    }
-}
-
-/**
- * Retorna o MIME type de um arquivo com base na sua extensão.
- * @param {string} filename - O nome do arquivo.
- * @returns {string} O MIME type correspondente.
- */
-function getMimeType(filename) {
-    const ext = path.extname(filename).toLowerCase();
-    switch (ext) {
-        case '.pdf':
-            return 'application/pdf';
-        case '.docx':
-            return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-        case '.doc':
-            return 'application/msword';
-        case '.jpg':
-        case '.jpeg':
-            return 'image/jpeg';
-        case '.png':
-            return 'image/png';
-        default:
-            return 'application/octet-stream';
-    }
-}
 
 /**
  * Verifica se a mensagem do cliente contém palavras-chave para acionar uma notificação.
  * @param {string} body - O texto da mensagem do cliente.
  * @returns {string | null} O tipo de notificação a ser enviada ('documento', 'humano') ou null se nenhuma for detectada.
  */
-function checkForKeywords(body) {
-    const keywordsHumano = ['falar com uma pessoa', 'falar com humano', 'atendente', 'contato humano', 'pessoa de verdade', 'ser humano'];
-    const keywordsDocumento = ['enviar documento', 'enviar arquivos', 'mandar foto', 'manda documento', 'manda foto', 'manda documento'];
-    const lowerBody = body.toLowerCase();
-    if (keywordsHumano.some(keyword => lowerBody.includes(keyword))) {
-        return 'humano';
-    }
-    if (keywordsDocumento.some(keyword => lowerBody.includes(keyword))) {
-        return 'documento';
-    }
-    return null;
-}
-
-/**
- * Gera uma resposta de texto usando a API do Google Gemini.
- * Tenta rotacionar entre as GEMINI_API_KEYS quando detectar sobrecarga (503 / overloaded / UNAVAILABLE).
- */
-async function generateGeminiResponse(history, systemPrompt) {
-    if (!GEMINI_API_KEYS || GEMINI_API_KEYS.length === 0) {
-        throw new Error("Nenhuma GEMINI API KEY disponível. Verifique o .env (GEMINI_API_KEYS).");
-    }
-
-    // Timeout REAL com AbortController
-    async function fetchJsonWithTimeout(url, options, timeout = 15000) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeout);
-
-        try {
-            const res = await fetch(url, {
-                ...options,
-                signal: controller.signal,
-            });
-
-            const text = await res.text().catch(() => "");
-            let json = null;
-            try { json = JSON.parse(text); } catch { }
-
-            return { res, text, json };
-        }
-        catch (err) {
-            if (err.name === "AbortError") {
-                console.warn("⚠ TIMEOUT DISPARADO!");
-            }
-            throw err;
-        }
-        finally {
-            clearTimeout(timer);
-        }
-    }
-
-    // --- CONSTRUÇÃO DO PROMPT ---
-    const permanentMemories = getSuperUserMemories();
-    const finalPrompt =
-        `${systemPrompt}\n\n` +
-        `--- Memórias Permanentes do Criador ---\n${permanentMemories}\n\n` +
-        `--- Histórico da Conversa Atual ---\n${history}`;
-
-    const requestBody = {
-        contents: [
-            { parts: [{ text: finalPrompt }] }
-        ]
-    };
-
-    const jsonBody = JSON.stringify(requestBody);
-
-    console.log("DEBUG: Tamanho do finalPrompt:", finalPrompt.length);
-    console.log("DEBUG: Tamanho do history:", history.length);
-    console.log("DEBUG: Iniciando stringify...");
-    console.log("DEBUG: stringify concluído. Tamanho:", jsonBody.length);
-
-    const baseUrl = url.split("?")[0];  // usa a variável já importada no index
-    if (!baseUrl) throw new Error("URL do Gemini inválida.");
-
-    const attempts = GEMINI_API_KEYS.length;
-
-    console.log("DEBUG: URL RECEBIDA DO initGemini:", url);
-    console.log("DEBUG: baseUrl:", baseUrl);
-    console.log("DEBUG: tryUrl (index 0):", `${baseUrl}?key=${GEMINI_API_KEYS[0]}`);
-
-    for (let i = 0; i < attempts; i++) {
-        const idx = (currentGeminiKeyIndex + i) % attempts;
-        const apiKey = GEMINI_API_KEYS[idx];
-        const tryUrl = `${baseUrl}?key=${apiKey}`;
-
-        console.log(`Tentando API key index=${idx} ${apiKey} (Attempt ${i + 1}/${attempts})`);
-
-        try {
-            const { res: response, text: textData, json: data } =
-                await fetchJsonWithTimeout(tryUrl, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    // CORREÇÃO: Passar jsonBody (string) diretamente, sem Readable.from() ou duplex: "half"
-                    body: jsonBody, 
-                });
-
-            if (!response.ok) {
-                const isOverloaded =
-                    response.status === 503 ||
-                    data?.error?.status === "UNAVAILABLE" ||
-                    data?.error?.message?.toLowerCase().includes("overload");
-
-                if (isOverloaded && i < attempts - 1) {
-                    console.warn("Gemini sobrecarregado — tentando próxima chave...");
-                    continue;
-                }
-
-                throw new Error(`Erro: ${response.status} - ${textData}`);
-            }
-
-            const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-
-            if (text) {
-                currentGeminiKeyIndex = idx;
-                return text.trim();
-            }
-
-            console.error("Resposta vazia do Gemini:", textData);
-            return "Não consegui gerar uma resposta desta vez.";
-        }
-        catch (err) {
-            const msg = (err.message || "").toLowerCase();
-
-            const isTemp =
-                msg.includes("abort") ||
-                msg.includes("timeout") ||
-                msg.includes("overload") ||
-                msg.includes("503");
-
-            if (isTemp && i < attempts - 1) {
-                console.warn("Erro temporário — próxima chave...");
-                continue;
-            }
-
-            console.error("Erro fatal no Gemini:", err);
-            return "Erro temporário. Tente novamente.";
-        }
-    }
-
-    return "Gemini indisponível no momento.";
-}
 
 /**
  * Verifica se o texto contém um link.
@@ -371,28 +76,6 @@ function userDirForJid(contactJid) {
     return path.join(tempDir, id);
 }
 
-// ADICIONADA: normaliza o número a partir do JID ou do participant no contexto da mensagem
-function normalizePhoneFromJid(contactJid, msg = null) {
-    if (!contactJid && !msg) return '';
-    // tenta extrair do contactJid primeiro
-    let idPart = String(contactJid || '');
-    if (idPart.includes('@')) idPart = idPart.split('@')[0];
-    let digits = (idPart.match(/\d+/g) || []).join('');
-    // fallback: tenta extrair do participant/quoted context da mensagem
-    if ((!digits || digits.length < 8) && msg) {
-        const participant = msg.message?.extendedTextMessage?.contextInfo?.participant
-            || msg.key?.participant
-            || msg.participant;
-        if (participant) {
-            const p = String(participant).split('@')[0];
-            digits = (p.match(/\d+/g) || []).join('');
-        }
-    }
-    // fallback final: remove tudo que não for dígito da identidade original
-    if (!digits) digits = idPart.replace(/[^0-9]/g, '');
-    return digits;
-}
-
 function markDocsReceived(contactJid) {
     const dir = userDirForJid(contactJid);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -415,11 +98,11 @@ function clearPendingDocs(contactJid) {
     try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch { }
 }
 
-function setBusy(contactJid) {
+export function setBusy(contactJid) {
     const file = path.join(userDirForJid(contactJid), 'busy.lock');
     try { fs.writeFileSync(file, String(Date.now()), 'utf8'); } catch { }
 }
-function clearBusy(contactJid) {
+export function clearBusy(contactJid) {
     const file = path.join(userDirForJid(contactJid), 'busy.lock');
     try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch { }
 }
@@ -472,6 +155,7 @@ function checkForDocumentsConfirmation(body) {
  * @param {object} sock - O objeto de conexão do Baileys.
  * @param {object} msg - A mensagem recebida.
  */
+
 async function processMessage(sock, msg) {
     if (!msg || !msg.message || msg.key?.fromMe) return;
 
@@ -654,23 +338,6 @@ async function processMessage(sock, msg) {
         }
     }
 
-    const notificationType = checkForKeywords(body);
-    if (notificationType) {
-        // solicita falar com humano -> notificar imediatamente (mantém comportamento anterior)
-        if (notificationType === 'humano') {
-            await sendNotification(sock, 'humano', senderJid || storageId || from, body, msg);
-        }
-        const clientReply = notificationType === 'humano'
-            ? "Entendido! Um de nossos atendentes entrará em contato com você em breve para continuar o atendimento. 🤝"
-            : "Recebi sua solicitação para enviar documentos. Por favor, envie-os e um de nossos atendentes irá analisar. Obrigado! 📄";
-        await sock.sendMessage(from, { text: clientReply });
-        // caso seja solicitação de envio de documentos, não apagar diretório (aguarda confirmação)
-        if (notificationType !== 'documento') {
-            try { fs.rmSync(userDir, { recursive: true, force: true }); } catch (e) { }
-        }
-        return;
-    }
-
     if (msg.message.audioMessage) {
         const reply = "Olá! Desculpe, mas não consigo ouvir áudios. Por favor, poderia me enviar sua mensagem por escrito? 😊";
         await sock.sendMessage(from, { text: reply });
@@ -702,10 +369,40 @@ async function processMessage(sock, msg) {
             console.log(`Gerando resposta com Gemini (prompt padrão) para ${from}...`);
             reply = await generateGeminiResponse(history, SYSTEM_PROMPT);
         }
+        console.log(`DEBUG: Resposta gerada para ${from}: ${reply}`);
 
         if (reply && reply.includes('[ENVIAR_DOCUMENTOS_CADASTRO]')) {
             console.log("Palavra-código detectada. Enviando documentos...");
             await sendDocuments(sock, from);
+            return;
+        }
+        if (reply && reply.includes('[getProductList]')) {
+            console.log("Palavra-código detectada.");
+            const msg = getProductList();
+            fs.appendFileSync(chatFile, `Flora: ${msg}\n`);
+            await sock.sendMessage(from, { text: msg });
+            return;
+        }
+        if (reply && reply.includes('[getProductPrices]')) {
+            console.log("Palavra-código detectada.");
+            const msg = getProductPrices();
+            fs.appendFileSync(chatFile, `Flora: ${msg}\n`);
+            await sock.sendMessage(from, { text: msg });
+            return;
+        }
+        if (reply && reply.includes('[getMedicContacts]')) {
+            console.log("Palavra-código detectada.");
+            const msg = getMedicContacts();
+            fs.appendFileSync(chatFile, `Flora: ${msg}\n`);
+            await sock.sendMessage(from, { text: msg });
+            return;
+        }
+        if (reply && reply.includes('[humanRequest]')) {
+            console.log("Palavra-código detectada.");
+            const msg = humanRequest();
+            fs.appendFileSync(chatFile, `Flora: ${msg}\n`);
+            await sendNotification(sock, 'humano', senderJid || storageId || from, body, msg);
+            await sock.sendMessage(from, { text: msg });
             return;
         }
 
@@ -713,9 +410,16 @@ async function processMessage(sock, msg) {
         fs.appendFileSync(chatFile, `Flora: ${reply}\n`);
 
     } catch (err) {
-        console.error("Erro ao gerar resposta do Gemini:", err);
-        const reply = "❌ Desculpe, ocorreu um erro. Tente novamente.";
-        try { await sock.sendMessage(from, { text: reply }); } catch (e) { }
+        // MUDANÇA: Log mais detalhado para identificar falhas de rede/timeout do Gemini
+        console.error("❌ Erro ao gerar resposta do Gemini ou na rede:", err.name, err.message, err);
+        const reply = "❌ Desculpe, ocorreu um erro na comunicação. Tente novamente em instantes.";
+        try {
+            // Tenta enviar a mensagem de erro ao cliente
+            await sock.sendMessage(from, { text: reply });
+        } catch (e) {
+            // Se falhar em enviar a mensagem de erro, apenas loga
+            console.error("❌ Erro ao enviar mensagem de erro de fallback:", e);
+        }
         fs.appendFileSync(chatFile, `Flora: ${reply}\n`);
     }
 }
