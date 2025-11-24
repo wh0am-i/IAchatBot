@@ -1,4 +1,4 @@
-import makeWASocket, { useMultiFileAuthState, isJidGroup } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, isJidGroup, DisconnectReason } from '@whiskeysockets/baileys';
 import P from 'pino';
 import fs from 'fs';
 import path from 'path';
@@ -11,6 +11,9 @@ import { getSuperUserMemoriesAsArray, saveSuperUserMemories, getIgnoredUsers, sa
 import { SYSTEM_PROMPT, SUPER_USER_PROMPT, SUPER_USER_JID, getProductList, getProductPrices, getMedicContacts, humanRequest } from './src/utils.js';
 clean_sessions();
 dotenv.config();
+
+// Estado atual da conexão baileys
+export let currentConnectionState = 'connecting';
 
 // --- NOVO: ler lista de chaves do .env (GEMINI_API_KEYS) e preparar índice rotativo ---
 export const GEMINI_API_KEYS = (process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '')
@@ -170,10 +173,26 @@ async function processMessage(sock, msg) {
         ? senderPhone
         : (isUserJid(replyJid) ? String(replyJid).split('@')[0] : '');
 
-    // from: JID usado para enviar respostas (prefere replyJid válido, senão constrói a partir do storageId)
-    const from = isUserJid(replyJid)
-        ? replyJid
-        : (storageId ? `${storageId}@s.whatsapp.net` : remote);
+    const isValidPhone = (num) => /^[0-9]{8,15}$/.test(num);
+
+    let from = null;
+    // prioriza replyJid quando é válido
+    if (isUserJid(replyJid)) {
+        from = replyJid;
+    }
+    // se storageId for um telefone de verdade
+    else if (isValidPhone(storageId)) {
+        from = `${storageId}@s.whatsapp.net`;
+    }
+    // usa remote SOMENTE se for um JID de usuário
+    else if (isUserJid(remote)) {
+        from = remote;
+    }
+    // fallback: aborta envio
+    else {
+        console.error("❌ Nenhum JID válido encontrado. Mensagem NÃO será enviada.");
+        return;
+    }
 
     // se estiver em envio de documentos, ignorar processamento para evitar gerar chamadas ao Gemini
     if (isBusy(storageId || from)) {
@@ -359,6 +378,7 @@ async function processMessage(sock, msg) {
     lastResponded[storageId || from] = now;
 
     const history = fs.readFileSync(chatFile, 'utf8');
+
     try {
         let reply;
 
@@ -401,12 +421,26 @@ async function processMessage(sock, msg) {
             console.log("Palavra-código detectada.");
             const msg = humanRequest();
             fs.appendFileSync(chatFile, `Flora: ${msg}\n`);
-            await sendNotification(sock, 'humano', senderJid || storageId || from, body, msg);
+            sendNotification(sock, 'humano', senderJid || storageId || from, body, msg);
             await sock.sendMessage(from, { text: msg });
             return;
         }
 
-        await sock.sendMessage(from, { text: reply });
+        // **PONTO DE VERIFICAÇÃO FINAL**
+        console.log(`DEBUG: Tentando enviar a resposta para ${from}.`);
+
+        try {
+            // Este é o PONTO DE FALHA
+            await sock.sendMessage(from, { text: reply });
+            console.log(`DEBUG: Mensagem enviada com sucesso para ${from}.`);
+
+        } catch (sendError) {
+            console.error(`❌ ERRO FATAL NO ENVIO (Baileys): Mensagem não enviada para ${from}.`, sendError);
+            // NÃO TENTA ENVIAR UMA MENSAGEM DE ERRO AQUI, pois o sock está quebrado.
+            fs.appendFileSync(chatFile, `Flora: ❌ ERRO DE ENVIO - ${reply}\n`);
+            return; // Aborta para evitar append no chat e continuar o loop.
+        }
+
         fs.appendFileSync(chatFile, `Flora: ${reply}\n`);
 
     } catch (err) {
@@ -474,18 +508,59 @@ function getSenderIdentifiers(msg) {
 
 async function start() {
     const { state, saveCreds } = await useMultiFileAuthState('auth');
-    const sock = makeWASocket({ auth: state, logger: P({ level: 'silent' }) });
-    sock.ev.on('connection.update', async update => {
+
+    const sock = makeWASocket({
+        auth: state,
+        logger: P({ level: 'silent' }),
+        printQRInTerminal: false, // Já usamos qrcode-terminal manualmente abaixo
+        // Adiciona timeouts para estabilizar a conexão e evitar quedas bruscas
+        connectTimeoutMs: 60000,
+        keepAliveIntervalMs: 10000,
+        emitOwnEvents: false,
+    });
+
+    sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
-        if (qr) qrcode.generate(qr, { small: true });
-        if (connection === 'close') console.log('Conexão fechada:', lastDisconnect?.error?.output?.statusCode);
+        currentConnectionState = connection;
+
+        if (qr) {
+            console.log('⚠️ Escaneie o QR Code abaixo:');
+            qrcode.generate(qr, { small: true });
+        }
+
+        if (connection === 'close') {
+            const statusCode = (lastDisconnect?.error)?.output?.statusCode;
+
+            // O erro 428 cai aqui. Verificamos se NÃO é um Logoff (401)
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+
+            console.log(`❌ Conexão fechada. Código: ${statusCode}. Tentando reconectar...`);
+
+            if (shouldReconnect) {
+                // Tenta reconectar após 3 segundos
+                setTimeout(() => {
+                    start();
+                }, 3000);
+            } else {
+                console.log('⛔ Você foi desconectado. Apague a pasta "auth" e escaneie o QR Code novamente.');
+            }
+        }
+
         if (connection === 'open') {
-            console.log('Conectado ao WhatsApp!');
+            console.log('✅ Conectado ao WhatsApp com sucesso!');
         }
     });
+
     sock.ev.on('creds.update', saveCreds);
+
     sock.ev.on('messages.upsert', async m => {
+        // Ignora mensagens antigas de sincronização (appends) para evitar processamento duplicado na reconexão
+        if (m.type === 'append') return;
+
         const msg = m.messages[0];
+        if (!msg.message) return;
+
+        // Chama sua função original processMessage que está preservada no arquivo
         await processMessage(sock, msg);
     });
 }
